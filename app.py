@@ -1,0 +1,632 @@
+import json
+import re
+from typing import Any
+
+import feedparser
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+import yfinance as yf
+from google import genai
+from google.genai import types
+
+# ==============================================================================
+# 1. CONFIGURATION DE LA PAGE & STYLE TERMINAL FINANCIER
+# ==============================================================================
+st.set_page_config(
+    page_title="European VC & Macro Weekly Tracker",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+    /* Fond profond façon macOS Sequoia / Tahoe */
+    .stApp {
+        background: radial-gradient(circle at 15% 15%, rgba(56, 189, 248, 0.14), transparent 35%),
+                    radial-gradient(circle at 85% 20%, rgba(167, 139, 250, 0.14), transparent 40%),
+                    radial-gradient(circle at 50% 90%, rgba(16, 185, 129, 0.08), transparent 40%),
+                    #0B0F17;
+        color: #F3F6FC;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", sans-serif;
+    }
+
+    /* Cartes Liquid Glass */
+    .glass-card {
+        background: rgba(255, 255, 255, 0.045);
+        backdrop-filter: blur(18px) saturate(140%);
+        -webkit-backdrop-filter: blur(18px) saturate(140%);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 16px;
+        padding: 18px 20px;
+        margin-bottom: 14px;
+        box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+    }
+
+    /* Grille de bulles Liquid Glass (tableaux onglets 1 & 2) */
+    .glass-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+        gap: 14px;
+        margin: 12px 0 18px 0;
+    }
+    .glass-bubble {
+        background: rgba(255, 255, 255, 0.045);
+        backdrop-filter: blur(18px) saturate(140%);
+        -webkit-backdrop-filter: blur(18px) saturate(140%);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 16px;
+        padding: 16px 18px;
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22);
+    }
+    .glass-bubble-title {
+        font-size: 15px;
+        font-weight: 600;
+        color: #F8FAFC;
+        margin-bottom: 6px;
+    }
+    .glass-bubble-meta {
+        font-size: 12px;
+        color: #93C5FD;
+        margin-bottom: 10px;
+        line-height: 1.4;
+    }
+    .glass-bubble-body {
+        font-size: 13.5px;
+        color: #E2E8F0;
+        line-height: 1.55;
+        white-space: normal;
+        word-break: break-word;
+    }
+    .glass-kv {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 13px;
+        padding: 4px 0;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .glass-kv:last-child {
+        border-bottom: none;
+    }
+    .glass-kv span:first-child {
+        color: #94A3B8;
+    }
+    .glass-kv span:last-child {
+        color: #F1F5F9;
+        font-weight: 500;
+    }
+
+    /* Badges stade / secteur */
+    .glass-badge {
+        display: inline-block;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 500;
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        margin-right: 6px;
+    }
+
+    /* Sidebar translucide */
+    section[data-testid="stSidebar"] {
+        background: rgba(15, 20, 30, 0.65);
+        backdrop-filter: blur(22px);
+        -webkit-backdrop-filter: blur(22px);
+        border-right: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    /* Métriques KPI en cartes */
+    div[data-testid="stMetric"] {
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 14px;
+        padding: 14px 16px;
+        backdrop-filter: blur(14px);
+    }
+
+    /* Onglets épurés */
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 8px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .stTabs [data-baseweb="tab"] {
+        background: rgba(255, 255, 255, 0.03);
+        border-radius: 10px 10px 0 0;
+        padding: 8px 18px;
+        border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .stTabs [aria-selected="true"] {
+        background: rgba(255, 255, 255, 0.10) !important;
+        border-bottom: 2px solid #38BDF8 !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+TICKERS: dict[str, str] = {
+    "CAC 40": "^FCHI",
+    "S&P 500": "^GSPC",
+    "Nasdaq": "^IXIC",
+    "Taux US 10 ans": "^TNX",
+    "EUR/USD": "EURUSD=X",
+}
+
+RSS_FEEDS: dict[str, str] = {
+    "EU-Startups": "https://www.eu-startups.com/feed/",
+    "TechCrunch Venture": "https://techcrunch.com/category/venture/feed/",
+    "FrenchWeb": "https://www.frenchweb.fr/feed/",
+    "Tech.eu": "https://tech.eu/feed/",
+}
+
+
+# ==============================================================================
+# 2. FONCTIONS QUANTITATIVES (MACRO & ASSET MANAGEMENT)
+# ==============================================================================
+@st.cache_data(ttl=3600)
+def fetch_market_data(period: str = "1y") -> pd.DataFrame:
+    series_map: dict[str, pd.Series] = {}
+
+    for label, symbol in TICKERS.items():
+        df = yf.download(
+            symbol,
+            period=period,
+            interval="1d",
+            auto_adjust=True,
+            progress=False,
+        )
+        if df is None or df.empty or "Close" not in df.columns:
+            continue
+
+        close_col = df["Close"]
+        if isinstance(close_col, pd.DataFrame):
+            close_col = close_col.iloc[:, 0]
+
+        s = pd.to_numeric(close_col, errors="coerce").dropna()
+        idx = pd.to_datetime(s.index)
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        s.index = idx
+        s = s[~s.index.duplicated(keep="last")].sort_index()
+        if not s.empty:
+            series_map[label] = s
+
+    if not series_map:
+        return pd.DataFrame()
+
+    # Union des dates sans ffill() global pour préserver l'historique réel de chaque actif
+    return pd.DataFrame(series_map).sort_index()
+
+
+def compute_macro_metrics(close_df: pd.DataFrame, rf_annual: float = 0.03) -> pd.DataFrame:
+    rows: list[dict[str, Any]] = []
+
+    for col in close_df.columns:
+        series = pd.to_numeric(close_df[col], errors="coerce").dropna()
+        if len(series) < 30:
+            continue
+
+        last_val = float(series.iloc[-1])
+
+        if len(series) >= 6:
+            base_5d = float(series.iloc[-6])
+            ret_5d = ((last_val - base_5d) / base_5d) * 100.0 if base_5d != 0 else np.nan
+        else:
+            ret_5d = np.nan
+
+        daily_ret = series.pct_change().dropna()
+        ann_return = float(daily_ret.mean() * 252.0)
+        ann_vol = float(daily_ret.std(ddof=1) * np.sqrt(252.0))
+
+              if col == "Taux US 10 ans":
+            var_bps = round((last_val - base_5d) * 100.0, 0) if len(series) >= 6 else None
+            rows.append(
+                {
+                    "Actif": col,
+                    "Dernier": round(last_val, 2),
+                    "Var. 5 séances": f"{int(var_bps):+d} bps" if var_bps is not None else None,
+                    "Var. 5 séances (%)": None,
+                    "Rend. Ann. (%)": None,
+                    "Vol. Ann. (%)": round(ann_vol * 100.0, 2),
+                    "Sharpe (simplifié)": None,
+                }
+            )
+        elif col == "EUR/USD":
+            rows.append(
+                {
+                    "Actif": col,
+                    "Dernier": round(last_val, 4),
+                    "Var. 5 séances (%)": round(ret_5d, 2) if pd.notna(ret_5d) else None,
+                    "Rend. Ann. (%)": None,
+                    "Vol. Ann. (%)": round(ann_vol * 100.0, 2),
+                    "Sharpe (simplifié)": None,
+                }
+            )
+        else:
+            rows.append(
+                {
+                    "Actif": col,
+                    "Dernier": round(last_val, 2),
+                    "Var. 5 séances (%)": round(ret_5d, 2) if pd.notna(ret_5d) else None,
+                    "Rend. Ann. (%)": round(ann_return * 100.0, 2),
+                    "Vol. Ann. (%)": round(ann_vol * 100.0, 2),
+                    "Sharpe (simplifié)": round(sharpe, 2) if pd.notna(sharpe) else None,
+                }
+            )
+
+    return pd.DataFrame(rows)
+
+
+def simulate_60_40_portfolio(close_df: pd.DataFrame) -> pd.Series:
+    equity_cols = [c for c in ["CAC 40", "S&P 500", "Nasdaq"] if c in close_df.columns]
+    eq_df = close_df[equity_cols].ffill().dropna(how="all")
+    eq_first = eq_df.bfill().iloc[0]
+    eq_norm = eq_df.div(eq_first) * 100.0
+    eq_index = eq_norm.mean(axis=1)
+
+    bond_ret = np.random.default_rng(42).normal(
+        0.035 / 252.0, 0.0025, size=len(eq_index)
+    )
+    bond_index = pd.Series(100.0 * np.cumprod(1.0 + bond_ret), index=eq_index.index)
+
+    return 0.60 * eq_index + 0.40 * bond_index
+
+
+# ==============================================================================
+# 3. FONCTIONS D'AFFICHAGE LIQUID GLASS (ONGLETS 1 & 2)
+# ==============================================================================
+def render_macro_glass(metrics_df: pd.DataFrame) -> None:
+    if metrics_df is None or metrics_df.empty:
+        return
+    cards: list[str] = []
+    for row in metrics_df.to_dict(orient="records"):
+        actif = str(row.get("Actif", "Indicateur"))
+        kv_rows = []
+        for k, v in row.items():
+            if k == "Actif":
+                continue
+            val_txt = "—" if v is None or (isinstance(v, float) and np.isnan(v)) else str(v)
+            kv_rows.append(f'<div class="glass-kv"><span>{k}</span><span>{val_txt}</span></div>')
+        cards.append(
+            f'<div class="glass-bubble">'
+            f'<div class="glass-bubble-title">{actif}</div>'
+            f'{"".join(kv_rows)}'
+            f'</div>'
+        )
+    st.markdown(f'<div class="glass-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
+
+
+def render_deals_glass(deals_df: pd.DataFrame) -> None:
+    if deals_df is None or deals_df.empty:
+        return
+    cards: list[str] = []
+    for row in deals_df.to_dict(orient="records"):
+        startup = str(row.get("startup", "Deal"))
+        montant = str(row.get("montant", "N/A"))
+        stade = str(row.get("stade", "N/A"))
+        secteur = str(row.get("secteur", "N/A"))
+        fonds = str(row.get("fonds_meneurs", "N/A"))
+        these = str(row.get("these_1_phrase", row.get("Thèse d'investissement", "")))
+        cards.append(
+            f'<div class="glass-bubble">'
+            f'<div class="glass-bubble-title">{startup}</div>'
+            f'<div class="glass-bubble-meta">'
+            f'<span class="glass-badge">{montant}</span>'
+            f'<span class="glass-badge">{stade}</span>'
+            f'<span class="glass-badge">{secteur}</span>'
+            f'</div>'
+            f'<div class="glass-bubble-body"><strong>Fonds meneurs :</strong> {fonds}</div>'
+            f'<div class="glass-bubble-body" style="margin-top:6px;"><strong>Thèse d&#39;investissement :</strong> {these}</div>'
+            f'</div>'
+        )
+    st.markdown(f'<div class="glass-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
+
+
+# ==============================================================================
+# 4. FONCTIONS VENTURE CAPITAL (RSS + GEMINI SDK OFFICIEL)
+# ==============================================================================
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_rss_articles(max_per_feed: int = 20) -> list[dict[str, str]]:
+    import ssl
+    import urllib.request
+    import certifi
+
+    articles: list[dict[str, str]] = []
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    headers = {"User-Agent": "Mozilla/5.0"}
+    seen_titles: set[str] = set()
+    for source, url in RSS_FEEDS.items():
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                parsed = feedparser.parse(resp.read())
+        except Exception:
+            continue
+        for entry in parsed.entries[:max_per_feed]:
+            title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", entry.get("title", ""))).strip()
+            norm = re.sub(r"\W+", "", title.lower())
+            if not norm or norm in seen_titles:
+                continue
+            seen_titles.add(norm)
+            raw_content = entry.content[0].get("value", "") if entry.get("content") else ""
+            summary_raw = raw_content or entry.get("summary", entry.get("description", ""))
+            summary_clean = " ".join(re.sub(r"<[^>]+>", " ", summary_raw).split()).strip()
+            articles.append(
+                {
+                    "source": source,
+                    "title": title,
+                    "link": entry.get("link", "").strip(),
+                    "summary": summary_clean[:700],
+                }
+            )
+    return articles
+
+
+def get_gemini_client(api_key: str) -> genai.Client:
+    return genai.Client(api_key=api_key.strip())
+
+
+def extract_vc_deals(client: genai.Client, articles: list[dict[str, str]]) -> pd.DataFrame:
+    deal_keywords = (
+        "levée", "lève", "millions", "m€", "m$", "series", "seed", "amorçage",
+        "raise", "raised", "funding", "round", "financing", "vc", "invest",
+        "rachat", "acquisition", "valorisation", "€", "$",
+    )
+    prioritized = [
+        a for a in articles
+        if any(k in f"{a.get('title', '')} {a.get('summary', '')}".lower() for k in deal_keywords)
+    ]
+    pool = prioritized if prioritized else articles
+
+    prompt = (
+        "Tu es un analyste VC/quantitatif. Analyse ces articles RSS et extrais les "
+        "opérations financières pertinentes : levées de fonds (prioritaires), tours de "
+        "table, financements, ou rachats/M&A chiffrés. N'invente aucune donnée : si un "
+        "champ est absent, mets 'N/A'. Retourne un tableau JSON d'objets avec exactement "
+        "ces clés : startup, montant, stade, fonds_meneurs, secteur, these_1_phrase.\n\n"
+        f"Articles :\n{json.dumps(pool[:25], ensure_ascii=False)}"
+    )
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            temperature=0.1,
+            response_mime_type="application/json",
+        ),
+    )
+    raw = getattr(response, "text", None)
+    if not raw:
+        return pd.DataFrame()
+    cleaned = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    data = json.loads(cleaned)
+    if isinstance(data, dict):
+        for k in ("deals", "data", "items", "results"):
+            if isinstance(data.get(k), list):
+                data = data[k]
+                break
+    return pd.DataFrame(data) if isinstance(data, list) else pd.DataFrame()
+
+
+def generate_linkedin_newsletter(
+    client: genai.Client,
+    macro_df: pd.DataFrame,
+    deals_df: pd.DataFrame,
+    issue_number: int = 1,
+) -> str:
+    macro_payload = macro_df.to_dict(orient="records") if not macro_df.empty else []
+    deals_payload = deals_df.head(5).to_dict(orient="records") if not deals_df.empty else []
+    prompt = (
+        f'Rédige une newsletter LinkedIn hebdomadaire sobre, analytique et précise '
+        f'(vocabulaire AM/VC : multiples, liquidité, taux directeurs, Série A). '
+        f'Zéro superlatif creux, zéro emoji (style sobre type Financial Times).\n\n'
+        f'Contraintes strictes :\n'
+        f'- Titre fixe : "Weekly Market & VC Pulse #{issue_number} — ..." (jamais "Typology").\n'
+        f'- Sépare systématiquement les levées de fonds (VC) des rachats/cessions (M&A / Exits) dans la section Non-Coté.\n'
+        f'- N\'invente aucun statut de liquidité, earn-out, valorisation ou technologie absente des données.\n'
+        f'- Garde la cohérence des signes et arrondis entre l\'accroche et les puces.\n'
+        f'- N\'utilise ni placeholders ([...], N/A) ni séparateurs "* * *".\n\n'
+        f'- N\'utilise ni placeholders ([...], N/A) ni séparateurs "* * *".\n'
+        f'- Pour le Taux US 10 ans (^TNX), exprime la variation en points de base (bps), sans jamais parler de rendement annualisé ni de ratio de Sharpe.\n'
+        f'- Pour l\'EUR/USD, indique uniquement le niveau et la variation hebdomadaire (%), sans ratio de Sharpe ni rendement annualisé.\n'
+        f'- Ne confonds jamais taux directeurs (court terme, Fed/BCE) et taux souverains à 10 ans (taux longs fixés par le marché) dans la passerelle Macro / VC.\n'
+        f'- Utilise toujours "volatilité annualisée" (jamais "volume annualisé") pour décrire la dispersion des rendements.\n'
+        f'1. Titre : "Weekly Market & VC Pulse #{issue_number} — ...".\n'
+        f'2. Le chiffre clé de la semaine (1 phrase).\n'
+        f'3. Côté Marchés (Asset Management) : 3 bullet points factuels.\n'
+        f'4. Côté Non-Coté (Venture Capital) : Levées et M&A/Exits séparés.\n'
+        f'5. La passerelle Macro / VC : 2 lignes.\n'
+        f'6. Signature exacte : "Étudiant en L3 Économie-Gestion à l\'Université de Bordeaux, '
+        f'je recherche activement une alternance de 24 mois en Asset Management ou Corporate Finance / VC '
+        f'à compter de septembre 2027. N\'hésitez pas à me contacter pour échanger."\n\n'
+        f'Données Macro : {json.dumps(macro_payload, ensure_ascii=False)}\n'
+        f'Deals VC : {json.dumps(deals_payload, ensure_ascii=False)}'
+    )
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config=types.GenerateContentConfig(temperature=0.15),
+    )
+    return (response.text or "").strip()
+
+
+# ==============================================================================
+# 5. BARRE LATÉRALE (CLÉ API + PARAMÈTRES — SANS DOUBLON)
+# ==============================================================================
+with st.sidebar:
+    with st.expander("⚙️ Paramètres & accès IA", expanded=False):
+        secret_key = ""
+        try:
+            if "GEMINI_API_KEY" in st.secrets:
+                secret_key = str(st.secrets["GEMINI_API_KEY"])
+        except Exception:
+            secret_key = ""
+        api_key_input = st.text_input(
+            "Clé API Google AI Studio",
+            value=secret_key,
+            type="password",
+            help="Saisie en mémoire uniquement. Prioritaire sur les Secrets Streamlit si renseignée.",
+        )
+        rf_pct = st.slider(
+            "Taux sans risque simplifié (%)",
+            min_value=0.0,
+            max_value=6.0,
+            value=3.0,
+            step=0.25,
+        )
+        issue_num = st.number_input(
+            "Numéro de newsletter",
+            min_value=1,
+            value=1,
+            step=1,
+            key="sidebar_issue_num",
+        )
+
+
+# ==============================================================================
+# 6. EN-TÊTE & ONGLETS
+# ==============================================================================
+st.title("European VC & Macro Weekly Tracker")
+st.caption("Terminal léger AM / VC — Données marché (yfinance), Deal Flow RSS & synthèse Gemini")
+
+close_df = fetch_market_data(period="1y")
+if close_df.empty:
+    st.error("Impossible de récupérer les données de marché pour le moment.")
+    st.stop()
+
+metrics_df = compute_macro_metrics(close_df, rf_annual=rf_pct / 100.0)
+st.session_state["macro_df"] = metrics_df
+
+tab1, tab2, tab3 = st.tabs(
+    [
+        "1. Macro & Asset Management",
+        "2. Deal Flow Venture Capital",
+        "3. Newsletter LinkedIn (1-clic)",
+    ]
+)
+
+# --- ONGLET 1 : MACRO ---
+with tab1:
+    kpi_cols = st.columns(len(metrics_df))
+    for idx, row in metrics_df.iterrows():
+        col = kpi_cols[idx % len(kpi_cols)]
+        if row["Actif"] == "Taux US 10 ans":
+            delta_txt = row.get("Var. 5 séances")
+        else:
+            val = row.get("Var. 5 séances (%)")
+            delta_txt = f"{val}%" if val is not None and pd.notna(val) else None
+        col.metric(label=row["Actif"], value=row["Dernier"], delta=delta_txt)
+
+
+    render_macro_glass(metrics_df)
+
+    norm_cols = [c for c in ["CAC 40", "S&P 500", "Nasdaq", "EUR/USD"] if c in close_df.columns]
+    norm_df = close_df[norm_cols].ffill().dropna(how="all")
+    norm_df = norm_df.div(norm_df.bfill().iloc[0]) * 100.0
+    fig_norm = px.line(norm_df, title="Performance normalisée sur 1 an (Base 100)")
+    st.plotly_chart(fig_norm, use_container_width=True)
+
+    port_60_40 = simulate_60_40_portfolio(close_df)
+    fig_port = go.Figure()
+    fig_port.add_trace(go.Scatter(x=port_60_40.index, y=port_60_40.values, name="Portefeuille 60/40 (Base 100)"))
+    if "S&P 500" in norm_df.columns:
+        fig_port.add_trace(go.Scatter(x=norm_df.index, y=norm_df["S&P 500"], name="S&P 500 (Base 100)"))
+    fig_port.update_layout(title="Simulateur 60% Actions / 40% proxy obligataire (Base 100)")
+    st.plotly_chart(fig_port, use_container_width=True)
+
+# --- ONGLET 2 : DEAL FLOW VC ---
+with tab2:
+    articles = fetch_rss_articles()
+    st.write(f"**{len(articles)}** articles récents aspirés (EU-Startups, TechCrunch Venture, FrenchWeb, Tech.eu).")
+
+    with st.expander("Voir les titres des articles"):
+        for a in articles:
+            st.write("-", a.get("title", a) if isinstance(a, dict) else a)
+
+    col_btn, col_reset, col_fallback = st.columns([1, 0.7, 2.3])
+    with col_btn:
+        extract_clicked = st.button("Extraire les levées de fonds (Gemini)", type="primary")
+    with col_reset:
+        if st.button("Réinitialiser"):
+            for k in ("vc_deals", "vc_deals_done", "vc_deals_error"):
+                st.session_state.pop(k, None)
+            st.rerun()
+    with col_fallback:
+        fallback_json = st.text_area(
+            "Secours manuel (coller un JSON de deals si pas de clé API)",
+            height=70,
+            placeholder='[{"startup":"Mistral","montant":"N/A","stade":"N/A","fonds_meneurs":"N/A","secteur":"IA","these_1_phrase":"..."}]',
+        )
+
+    active_key = api_key_input.strip()
+    if extract_clicked:
+        if not active_key:
+            st.warning("Aucune clé API saisie : renseigne ta clé dans la barre latérale ou utilise le secours JSON.")
+        else:
+            with st.spinner("Analyse des flux RSS par Gemini 3.5 Flash-Lite..."):
+                try:
+                    client = get_gemini_client(active_key)
+                    deals = extract_vc_deals(client, articles)
+                    if not deals.empty or st.session_state.get("vc_deals", pd.DataFrame()).empty:
+                        st.session_state["vc_deals"] = deals
+                    st.session_state["vc_deals_done"] = True
+                    st.session_state.pop("vc_deals_error", None)
+                except Exception as e:
+                    st.session_state["vc_deals_error"] = str(e)
+
+    if fallback_json.strip() and not st.session_state.get("vc_deals_done") and "vc_deals" not in st.session_state:
+        try:
+            st.session_state["vc_deals"] = pd.DataFrame(json.loads(fallback_json))
+            st.session_state["vc_deals_done"] = True
+            st.session_state.pop("vc_deals_error", None)
+        except json.JSONDecodeError:
+            st.error("JSON de secours invalide.")
+
+    if st.session_state.get("vc_deals_error"):
+        st.error(f"Erreur Gemini : {st.session_state['vc_deals_error']}")
+
+    deals_df = st.session_state.get("vc_deals", pd.DataFrame())
+    if not deals_df.empty:
+        render_deals_glass(deals_df)
+        with st.expander("Voir le tableau brut"):
+            st.dataframe(
+                deals_df.rename(columns={"these_1_phrase": "Thèse d'investissement"}),
+                use_container_width=True,
+                hide_index=True,
+            )
+    elif st.session_state.get("vc_deals_done"):
+        st.info("Extraction terminée : aucune levée de fonds détectée dans ces articles.")
+    else:
+        st.info("Lance l'extraction pour afficher les levées de fonds.")
+
+# --- ONGLET 3 : NEWSLETTER LINKEDIN ---
+with tab3:
+    st.markdown("### Newsletter LinkedIn")
+    st.caption("Génère ton édition hebdomadaire prête à publier (format AM / VC).")
+
+    active_key = api_key_input.strip()
+    if st.button("Générer la newsletter", type="primary", use_container_width=False):
+        if not active_key:
+            st.warning("Entre ta clé API Gemini dans « Paramètres & accès IA ».")
+        else:
+            with st.spinner("Rédaction en cours..."):
+                client = get_gemini_client(active_key)
+                newsletter = generate_linkedin_newsletter(
+                    client,
+                    macro_df=st.session_state.get("macro_df", pd.DataFrame()),
+                    deals_df=st.session_state.get("vc_deals", pd.DataFrame()),
+                    issue_number=int(issue_num),
+                )
+                st.session_state["newsletter_text"] = newsletter
+
+    if st.session_state.get("newsletter_text"):
+        st.markdown(
+            f'<div class="glass-card" style="white-space:pre-wrap; line-height:1.6;">{st.session_state["newsletter_text"]}</div>',
+            unsafe_allow_html=True,
+        )
