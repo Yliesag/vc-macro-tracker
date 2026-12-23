@@ -206,63 +206,51 @@ def fetch_market_data(period: str = "1y") -> pd.DataFrame:
 
 
 def compute_macro_metrics(close_df: pd.DataFrame, rf_annual: float = 0.03) -> pd.DataFrame:
+    if close_df is None or close_df.empty:
+        return pd.DataFrame()
     rows: list[dict[str, Any]] = []
-
     for col in close_df.columns:
         series = pd.to_numeric(close_df[col], errors="coerce").dropna()
         if len(series) < 30:
             continue
-
         last_val = float(series.iloc[-1])
-
-        if len(series) >= 6:
-            base_5d = float(series.iloc[-6])
-            ret_5d = ((last_val - base_5d) / base_5d) * 100.0 if base_5d != 0 else np.nan
-        else:
-            ret_5d = np.nan
-
+        base_5d = float(series.iloc[-6]) if len(series) >= 6 else np.nan
+        ret_5d = ((last_val - base_5d) / base_5d) * 100.0 if (len(series) >= 6 and pd.notna(base_5d) and base_5d != 0) else np.nan
         daily_ret = series.pct_change().dropna()
-        ann_return = float(daily_ret.mean() * 252.0)
-        ann_vol = float(daily_ret.std(ddof=1) * np.sqrt(252.0))
+        ann_return = float(daily_ret.mean() * 252.0) if not daily_ret.empty else np.nan
+        ann_vol = float(daily_ret.std(ddof=1) * np.sqrt(252.0)) if len(daily_ret) > 1 else np.nan
+        sharpe = (ann_return - rf_annual) / ann_vol if (pd.notna(ann_return) and pd.notna(ann_vol) and ann_vol > 0) else np.nan
 
-              if col == "Taux US 10 ans":
-            var_bps = round((last_val - base_5d) * 100.0, 0) if len(series) >= 6 else None
-            rows.append(
-                {
-                    "Actif": col,
-                    "Dernier": round(last_val, 2),
-                    "Var. 5 séances": f"{int(var_bps):+d} bps" if var_bps is not None else None,
-                    "Var. 5 séances (%)": None,
-                    "Rend. Ann. (%)": None,
-                    "Vol. Ann. (%)": round(ann_vol * 100.0, 2),
-                    "Sharpe (simplifié)": None,
-                }
-            )
+        if col == "Taux US 10 ans":
+            var_bps = round((last_val - base_5d) * 100.0, 0) if (len(series) >= 6 and pd.notna(base_5d)) else None
+            rows.append({
+                "Actif": col,
+                "Dernier": round(last_val, 2),
+                "Var. 5 séances": f"{int(var_bps):+d} bps" if var_bps is not None else None,
+                "Var. 5 séances (%)": None,
+                "Rend. Ann. (%)": None,
+                "Vol. Ann. (%)": round(ann_vol * 100.0, 2) if pd.notna(ann_vol) else None,
+                "Sharpe (simplifié)": None,
+            })
         elif col == "EUR/USD":
-            rows.append(
-                {
-                    "Actif": col,
-                    "Dernier": round(last_val, 4),
-                    "Var. 5 séances (%)": round(ret_5d, 2) if pd.notna(ret_5d) else None,
-                    "Rend. Ann. (%)": None,
-                    "Vol. Ann. (%)": round(ann_vol * 100.0, 2),
-                    "Sharpe (simplifié)": None,
-                }
-            )
+            rows.append({
+                "Actif": col,
+                "Dernier": round(last_val, 4),
+                "Var. 5 séances (%)": round(ret_5d, 2) if pd.notna(ret_5d) else None,
+                "Rend. Ann. (%)": None,
+                "Vol. Ann. (%)": round(ann_vol * 100.0, 2) if pd.notna(ann_vol) else None,
+                "Sharpe (simplifié)": None,
+            })
         else:
-            rows.append(
-                {
-                    "Actif": col,
-                    "Dernier": round(last_val, 2),
-                    "Var. 5 séances (%)": round(ret_5d, 2) if pd.notna(ret_5d) else None,
-                    "Rend. Ann. (%)": round(ann_return * 100.0, 2),
-                    "Vol. Ann. (%)": round(ann_vol * 100.0, 2),
-                    "Sharpe (simplifié)": round(sharpe, 2) if pd.notna(sharpe) else None,
-                }
-            )
-
+            rows.append({
+                "Actif": col,
+                "Dernier": round(last_val, 2),
+                "Var. 5 séances (%)": round(ret_5d, 2) if pd.notna(ret_5d) else None,
+                "Rend. Ann. (%)": round(ann_return * 100.0, 2) if pd.notna(ann_return) else None,
+                "Vol. Ann. (%)": round(ann_vol * 100.0, 2) if pd.notna(ann_vol) else None,
+                "Sharpe (simplifié)": round(sharpe, 2) if pd.notna(sharpe) else None,
+            })
     return pd.DataFrame(rows)
-
 
 def simulate_60_40_portfolio(close_df: pd.DataFrame) -> pd.Series:
     equity_cols = [c for c in ["CAC 40", "S&P 500", "Nasdaq"] if c in close_df.columns]
@@ -308,7 +296,7 @@ def render_deals_glass(deals_df: pd.DataFrame) -> None:
         return
     cards: list[str] = []
     for row in deals_df.to_dict(orient="records"):
-        startup = str(row.get("startup", "Deal"))
+        startup = str(row.get("entreprise") or row.get("startup") or "Deal")
         montant = str(row.get("montant", "N/A"))
         stade = str(row.get("stade", "N/A"))
         secteur = str(row.get("secteur", "N/A"))
@@ -374,24 +362,26 @@ def get_gemini_client(api_key: str) -> genai.Client:
 
 
 def extract_vc_deals(client: genai.Client, articles: list[dict[str, str]]) -> pd.DataFrame:
-    deal_keywords = (
-        "levée", "lève", "millions", "m€", "m$", "series", "seed", "amorçage",
-        "raise", "raised", "funding", "round", "financing", "vc", "invest",
-        "rachat", "acquisition", "valorisation", "€", "$",
-    )
-    prioritized = [
-        a for a in articles
-        if any(k in f"{a.get('title', '')} {a.get('summary', '')}".lower() for k in deal_keywords)
+    if not articles:
+        return pd.DataFrame()
+    compact_articles = [
+        {"title": a["title"], "summary": a["summary"][:280], "link": a["link"]}
+        for a in articles[:25]
     ]
-    pool = prioritized if prioritized else articles
-
     prompt = (
-        "Tu es un analyste VC/quantitatif. Analyse ces articles RSS et extrais les "
-        "opérations financières pertinentes : levées de fonds (prioritaires), tours de "
-        "table, financements, ou rachats/M&A chiffrés. N'invente aucune donnée : si un "
-        "champ est absent, mets 'N/A'. Retourne un tableau JSON d'objets avec exactement "
-        "ces clés : startup, montant, stade, fonds_meneurs, secteur, these_1_phrase.\n\n"
-        f"Articles :\n{json.dumps(pool[:25], ensure_ascii=False)}"
+        "Extract European Venture Capital financing rounds and M&A/exit deals from these RSS items. "
+        "Return ONLY a valid JSON array of objects with exact keys: "
+        "entreprise, montant, devise, stade, fonds_meneurs, secteur, is_public, these_1_phrase, source_url. "
+        "Strict rules: "
+        "1) Write these_1_phrase and stade in institutional English (no French-English mix). "
+        "2) Single-stage rule: NEVER use hybrid labels like 'Series E / M&A'. Classify by the single most recent primary event "
+        "(e.g., 'Seed', 'Series A', 'Series B', 'Non-dilutive financing', 'M&A / Acquisition', 'Exit'). "
+        "3) Amount isolation: if the primary event is M&A / Acquisition or an unpriced takeover rumor, set montant to 'N/A'. "
+        "Do NOT put a past financing round amount in montant (mention historical rounds only briefly in these_1_phrase). "
+        "4) Public status: set is_public to true if the company is publicly listed (default false). "
+        "5) Keep the original currency symbol/code in devise when stated (e.g., 'EUR', 'USD', 'GBP'), or 'N/A'. "
+        "6) Use 'N/A' for unknown fields.\n\n"
+        + json.dumps(compact_articles, ensure_ascii=False)
     )
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
@@ -401,17 +391,165 @@ def extract_vc_deals(client: genai.Client, articles: list[dict[str, str]]) -> pd
             response_mime_type="application/json",
         ),
     )
-    raw = getattr(response, "text", None)
-    if not raw:
+    raw = (response.text or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
+    try:
+        data = json.loads(raw)
+    except Exception:
+        match = re.search(r"\[.*\]", raw, re.DOTALL)
+        data = json.loads(match.group(0)) if match else []
+    if not isinstance(data, list):
         return pd.DataFrame()
-    cleaned = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    data = json.loads(cleaned)
-    if isinstance(data, dict):
-        for k in ("deals", "data", "items", "results"):
-            if isinstance(data.get(k), list):
-                data = data[k]
-                break
-    return pd.DataFrame(data) if isinstance(data, list) else pd.DataFrame()
+    df = pd.DataFrame(data)
+    if not df.empty and "is_public" not in df.columns:
+        df["is_public"] = False
+    return df
+
+
+def _parse_amount_to_millions(raw_amount: Any) -> float | None:
+    if raw_amount is None:
+        return None
+    s = str(raw_amount).strip()
+    if not s or s.upper() in {"N/A", "NA", "NONE", "UNDISCLOSED", "UNDISCLOSED AMOUNT"}:
+        return None
+    m = re.search(r"([0-9]+(?:[.,][0-9]+)?)", s.replace(" ", ""))
+    if not m:
+        return None
+    val = float(m.group(1).replace(",", "."))
+    low = s.lower()
+    if any(tok in low for tok in ("billion", "bn", "mds", "milliard")) or re.search(r"(?<![a-z])b(?![a-z])", low):
+        val *= 1000.0
+    elif any(tok in low for tok in ("thousand", "k")) and "million" not in low:
+        val /= 1000.0
+    return val
+
+
+def _format_deal_amount(raw_amount: Any, currency: Any) -> str | None:
+    val = _parse_amount_to_millions(raw_amount)
+    if val is None:
+        return None
+    cur = str(currency or "").strip().upper()
+    raw_s = str(raw_amount or "").lower()
+    if cur in {"EUR", "€"} or "€" in raw_s or "eur" in raw_s:
+        sym = "€"
+    elif cur in {"USD", "$"} or "$" in raw_s or "usd" in raw_s:
+        sym = "$"
+    elif cur in {"GBP", "£"} or "£" in raw_s or "gbp" in raw_s:
+        sym = "£"
+    else:
+        sym = ""
+
+    if val >= 1000.0:
+        b_val = val / 1000.0
+        num_str = f"{b_val:.2f}".rstrip("0").rstrip(".")
+        unit = "B"
+    else:
+        num_str = f"{val:.2f}".rstrip("0").rstrip(".")
+        unit = "M"
+
+    return f"{sym}{num_str}{unit}" if sym else f"{num_str}{unit}"
+
+
+def _is_ma_stage(stage: str) -> bool:
+    s = (stage or "").lower()
+    return any(k in s for k in ("m&a", "acquisition", "acquire", "exit", "buyout", "takeover"))
+
+
+def prepare_deals_payload(deals_df: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
+    if deals_df is None or deals_df.empty:
+        return {"vc_deals": [], "ma_deals": []}
+    seen: set[str] = set()
+    vc_items: list[tuple[float, dict[str, Any]]] = []
+    ma_items: list[dict[str, Any]] = []
+
+    for _, row in deals_df.iterrows():
+        company = str(row.get("entreprise") or row.get("company") or "").strip()
+        if not company:
+            continue
+        key = re.sub(r"[^a-z0-9]", "", company.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+
+        stage = str(row.get("stade", "N/A")).strip() or "N/A"
+        is_public = bool(row.get("is_public", False))
+        leads_raw = str(row.get("fonds_meneurs", "N/A")).strip()
+        leads = None if (not leads_raw or leads_raw.upper() in {"N/A", "NA", "NONE"}) else leads_raw
+        thesis = str(row.get("these_1_phrase", "")).strip()
+        raw_amt = row.get("montant", "N/A")
+        currency = row.get("devise", "")
+
+        amt_num = _parse_amount_to_millions(raw_amt)
+        amt_fmt = _format_deal_amount(raw_amt, currency)
+
+        if _is_ma_stage(stage):
+            ma_items.append({
+                "company": company,
+                "stage": stage,
+                "amount": amt_fmt,
+                "amount_status": "disclosed" if amt_fmt else "undisclosed amount",
+                "is_public": is_public,
+                "acquirer_or_advisor": leads,
+                "thesis": thesis,
+            })
+        else:
+            vc_items.append((
+                amt_num if amt_num is not None else -1.0,
+                {
+                    "company": company,
+                    "stage": stage,
+                    "amount": amt_fmt,
+                    "amount_status": "disclosed" if amt_fmt else "undisclosed amount",
+                    "is_public": is_public,
+                    "leads": leads,
+                    "thesis": thesis,
+                },
+            ))
+
+    vc_items.sort(key=lambda t: t[0], reverse=True)
+    return {
+        "vc_deals": [item for _, item in vc_items],
+        "ma_deals": ma_items,
+    }
+
+
+def format_macro_payload(macro_df: pd.DataFrame) -> list[dict[str, Any]]:
+    if macro_df is None or macro_df.empty:
+        return []
+    label_map = {
+        "CAC 40": "CAC 40",
+        "S&P 500": "S&P 500",
+        "Nasdaq": "Nasdaq",
+        "Taux US 10 ans": "US 10-Year Treasury Yield",
+        "EUR/USD": "EUR/USD",
+    }
+    formatted: list[dict[str, Any]] = []
+    for row in macro_df.to_dict(orient="records"):
+        asset_raw = str(row.get("Actif", "")).strip()
+        asset = label_map.get(asset_raw, asset_raw)
+        out: dict[str, Any] = {"Asset": asset}
+        for k, v in row.items():
+            if k == "Actif":
+                continue
+            if isinstance(v, float) and not pd.isna(v):
+                if asset == "US 10-Year Treasury Yield" and "Rend" in k:
+                    continue
+                if "%" in k or "Vol" in k or "Rend" in k:
+                    sign = "+" if ("Var" in k and v > 0) else ""
+                    out[k] = f"{sign}{v:.2f}%"
+                elif "Dernier" in k:
+                    if asset == "EUR/USD":
+                        out[k] = f"{v:,.4f}"
+                    elif asset == "US 10-Year Treasury Yield":
+                        out[k] = f"{v:.2f}%"
+                    else:
+                        out[k] = f"{v:,.2f}"
+                else:
+                    out[k] = round(v, 2)
+            else:
+                out[k] = v
+        formatted.append(out)
+    return formatted
 
 
 def generate_linkedin_newsletter(
@@ -419,42 +557,48 @@ def generate_linkedin_newsletter(
     macro_df: pd.DataFrame,
     deals_df: pd.DataFrame,
     issue_number: int = 1,
+    period_label: str = "the last 5 trading sessions",
 ) -> str:
-    macro_payload = macro_df.to_dict(orient="records") if not macro_df.empty else []
-    deals_payload = deals_df.head(5).to_dict(orient="records") if not deals_df.empty else []
-    prompt = (
-        f'Rédige une newsletter LinkedIn hebdomadaire sobre, analytique et précise '
-        f'(vocabulaire AM/VC : multiples, liquidité, taux directeurs, Série A). '
-        f'Zéro superlatif creux, zéro emoji (style sobre type Financial Times).\n\n'
-        f'Contraintes strictes :\n'
-        f'- Titre fixe : "Weekly Market & VC Pulse #{issue_number} — ..." (jamais "Typology").\n'
-        f'- Sépare systématiquement les levées de fonds (VC) des rachats/cessions (M&A / Exits) dans la section Non-Coté.\n'
-        f'- N\'invente aucun statut de liquidité, earn-out, valorisation ou technologie absente des données.\n'
-        f'- Garde la cohérence des signes et arrondis entre l\'accroche et les puces.\n'
-        f'- N\'utilise ni placeholders ([...], N/A) ni séparateurs "* * *".\n\n'
-        f'- N\'utilise ni placeholders ([...], N/A) ni séparateurs "* * *".\n'
-        f'- Pour le Taux US 10 ans (^TNX), exprime la variation en points de base (bps), sans jamais parler de rendement annualisé ni de ratio de Sharpe.\n'
-        f'- Pour l\'EUR/USD, indique uniquement le niveau et la variation hebdomadaire (%), sans ratio de Sharpe ni rendement annualisé.\n'
-        f'- Ne confonds jamais taux directeurs (court terme, Fed/BCE) et taux souverains à 10 ans (taux longs fixés par le marché) dans la passerelle Macro / VC.\n'
-        f'- Utilise toujours "volatilité annualisée" (jamais "volume annualisé") pour décrire la dispersion des rendements.\n'
-        f'1. Titre : "Weekly Market & VC Pulse #{issue_number} — ...".\n'
-        f'2. Le chiffre clé de la semaine (1 phrase).\n'
-        f'3. Côté Marchés (Asset Management) : 3 bullet points factuels.\n'
-        f'4. Côté Non-Coté (Venture Capital) : Levées et M&A/Exits séparés.\n'
-        f'5. La passerelle Macro / VC : 2 lignes.\n'
-        f'6. Signature exacte : "Étudiant en L3 Économie-Gestion à l\'Université de Bordeaux, '
-        f'je recherche activement une alternance de 24 mois en Asset Management ou Corporate Finance / VC '
-        f'à compter de septembre 2027. N\'hésitez pas à me contacter pour échanger."\n\n'
-        f'Données Macro : {json.dumps(macro_payload, ensure_ascii=False)}\n'
-        f'Deals VC : {json.dumps(deals_payload, ensure_ascii=False)}'
-    )
+    macro_payload = format_macro_payload(macro_df)
+    deals_payload = prepare_deals_payload(deals_df)
+
+    prompt = f"""You are an institutional financial editor. Write the LinkedIn newsletter 'Market & VC Pulse #{issue_number}' 100% in institutional English (section headers, macro commentary, VC/Corporate Finance bridge, disclaimer, and About block). Zero hype, zero emojis, Financial Times tone.
+
+Strict rules:
+1. Period & formatting: explicitly reference {period_label} in English (never French). Use US thousands commas and no space before % (e.g., 7,346.41, +6.57%). Use exact English asset names from MACRO_DATA (including "US 10-Year Treasury Yield").
+2. Anti-duplication: each company must appear AT MOST ONCE across the entire newsletter.
+   - Venture Capital & Structured Finance: vc_deals ONLY, sorted in descending ticket order (undisclosed amounts last).
+   - M&A & Exits: ma_deals ONLY.
+3. Strict amount & status template (NO hardcoded "(undisclosed amount)" after disclosed amounts):
+   - If amount is non-null (e.g., €23M, $1.5B), print ONLY that amount — NEVER append "(undisclosed amount)".
+   - If amount is null / N/A, write "(undisclosed amount)".
+   - If is_public is true, append " (publicly listed)" immediately after the company name (apply to BOTH VC and M&A, e.g., Einride (publicly listed), Criteo (publicly listed)).
+   - In M&A & Exits, NEVER use "led by". Use "acquired by <name>" for confirmed acquisitions and "bid by <name>" or "exclusive buyout talks with <name>" for unconfirmed bids/rumors.
+   - In VC, if leads is null, omit investor mentions completely.
+4. Asset class rigor:
+   - US 10-Year Treasury Yield: report level (%) and bps change only (no annualized return, no Sharpe).
+   - EUR/USD: report level and % change only (no annualized return, no Sharpe).
+   - Never confuse policy rates with 10Y sovereign yields; always use "annualized volatility".
+5. Structure:
+   - Title: Market & VC Pulse #{issue_number} — ...
+   - Key takeaway (1 sentence).
+   - Markets (Asset Management): CAC 40, S&P 500, Nasdaq, US 10-Year Treasury Yield, EUR/USD.
+   - Venture Capital & Structured Finance.
+   - M&A & Exits.
+   - Macro / Corporate Finance Bridge (2-3 nuanced lines).
+   - Disclaimer: brief non-investment-advice note.
+   - Exact About block:
+     "About: Third-year Economics & Management undergraduate at the University of Bordeaux, seeking a Summer 2027 internship followed by a 24-month apprenticeship (alternance) starting September 2027 in Asset Management, Corporate Finance, or Venture Capital. Feel free to reach out to connect."
+
+MACRO_DATA: {json.dumps(macro_payload, ensure_ascii=False)}
+DEALS_DATA: {json.dumps(deals_payload, ensure_ascii=False)}"""
+
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=prompt,
         config=types.GenerateContentConfig(temperature=0.15),
     )
     return (response.text or "").strip()
-
 
 # ==============================================================================
 # 5. BARRE LATÉRALE (CLÉ API + PARAMÈTRES — SANS DOUBLON)
@@ -621,6 +765,7 @@ with tab3:
                     client,
                     macro_df=st.session_state.get("macro_df", pd.DataFrame()),
                     deals_df=st.session_state.get("vc_deals", pd.DataFrame()),
+                    period_label=f"the last 5 trading sessions ended {close_df.index.max().strftime('%B %d, %Y')}",
                     issue_number=int(issue_num),
                 )
                 st.session_state["newsletter_text"] = newsletter
