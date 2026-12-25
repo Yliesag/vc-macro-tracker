@@ -1,3 +1,4 @@
+import html
 import json
 import re
 from typing import Any
@@ -275,17 +276,46 @@ def render_macro_glass(metrics_df: pd.DataFrame) -> None:
         return
     cards: list[str] = []
     for row in metrics_df.to_dict(orient="records"):
-        actif = str(row.get("Actif", "Indicateur"))
+        actif = html.escape(str(row.get("Actif", "Indicateur")), quote=True)
         kv_rows = []
         for k, v in row.items():
             if k == "Actif":
                 continue
             val_txt = "—" if v is None or (isinstance(v, float) and np.isnan(v)) else str(v)
-            kv_rows.append(f'<div class="glass-kv"><span>{k}</span><span>{val_txt}</span></div>')
+            kv_rows.append(
+                f'<div class="glass-kv"><span>{html.escape(str(k), quote=True)}</span>'
+                f'<span>{html.escape(val_txt, quote=True)}</span></div>'
+            )
         cards.append(
             f'<div class="glass-bubble">'
             f'<div class="glass-bubble-title">{actif}</div>'
             f'{"".join(kv_rows)}'
+            f'</div>'
+        )
+    st.markdown(f'<div class="glass-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
+
+
+def render_deals_glass(deals_df: pd.DataFrame) -> None:
+    if deals_df is None or deals_df.empty:
+        return
+    cards: list[str] = []
+    for row in deals_df.to_dict(orient="records"):
+        startup = html.escape(str(row.get("entreprise") or row.get("startup") or "Deal"), quote=True)
+        montant = html.escape(str(row.get("montant", "N/A")), quote=True)
+        stade = html.escape(str(row.get("stade", "N/A")), quote=True)
+        secteur = html.escape(str(row.get("secteur", "N/A")), quote=True)
+        fonds = html.escape(str(row.get("fonds_meneurs", "N/A")), quote=True)
+        these = html.escape(str(row.get("these_1_phrase", row.get("Thèse d'investissement", ""))), quote=True)
+        cards.append(
+            f'<div class="glass-bubble">'
+            f'<div class="glass-bubble-title">{startup}</div>'
+            f'<div class="glass-bubble-meta">'
+            f'<span class="glass-badge">{montant}</span>'
+            f'<span class="glass-badge">{stade}</span>'
+            f'<span class="glass-badge">{secteur}</span>'
+            f'</div>'
+            f'<div class="glass-bubble-body"><strong>Fonds meneurs :</strong> {fonds}</div>'
+            f'<div class="glass-bubble-body" style="margin-top:6px;"><strong>Thèse d&#39;investissement :</strong> {these}</div>'
             f'</div>'
         )
     st.markdown(f'<div class="glass-grid">{"".join(cards)}</div>', unsafe_allow_html=True)

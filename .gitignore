@@ -5,3 +5,5 @@ __pycache__/
 .streamlit/secrets.toml
 .DS_Store
 run.command
+*.bak*
+app.py.broken
