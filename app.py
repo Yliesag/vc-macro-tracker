@@ -1,5 +1,7 @@
+import hmac
 import html
 import json
+import os
 import re
 from typing import Any
 
@@ -9,6 +11,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 import yfinance as yf
 from google import genai
 from google.genai import types
@@ -169,6 +172,158 @@ RSS_FEEDS: dict[str, str] = {
 
 
 # ==============================================================================
+# 1B. ACCÈS DISCRET ONGLET 3 & EXTRACTION SOURCES ONGLET 2
+# ==============================================================================
+def _get_configured_value(*keys: str) -> str:
+    for key in keys:
+        try:
+            if key in st.secrets:
+                val = str(st.secrets[key]).strip()
+                if val:
+                    return val
+        except Exception:
+            pass
+        env_val = os.getenv(key, "").strip()
+        if env_val:
+            return env_val
+    return ""
+
+
+def _is_valid_api_key_format(value: str) -> bool:
+    v = value.strip()
+    return len(v) >= 20 and not any(ch.isspace() for ch in v)
+
+
+def _matches_secret(candidate: str, expected: str) -> bool:
+    if not candidate or not expected:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _is_tab3_unlocked(active_api_key: str) -> bool:
+    if st.session_state.get("tab3_unlocked", False):
+        return True
+    configured_key = _get_configured_value("GEMINI_API_KEY", "GOOGLE_API_KEY")
+    if configured_key and _is_valid_api_key_format(configured_key):
+        return True
+    if active_api_key and _is_valid_api_key_format(active_api_key):
+        return True
+    return False
+
+
+def _normalize_http_url(raw: Any) -> str:
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+        return ""
+    s = str(raw).strip()
+    if not s or s.upper() in {"N/A", "NA", "NONE", "NULL"}:
+        return ""
+    if s.startswith("http://") or s.startswith("https://"):
+        return s
+    return ""
+
+
+def extract_tab2_source_urls(
+    articles: list[dict[str, str]],
+    deals_df: pd.DataFrame | None = None,
+) -> list[str]:
+    seen: set[str] = set()
+    urls: list[str] = []
+
+    for art in articles or []:
+        if not isinstance(art, dict):
+            continue
+        for field in ("url", "link"):
+            u = _normalize_http_url(art.get(field))
+            if u and u not in seen:
+                seen.add(u)
+                urls.append(u)
+                break
+
+    if deals_df is not None and not deals_df.empty:
+        for row in deals_df.to_dict(orient="records"):
+            for field in ("source_url", "url", "link"):
+                u = _normalize_http_url(row.get(field))
+                if u and u not in seen:
+                    seen.add(u)
+                    urls.append(u)
+                    break
+
+    return urls
+
+
+def render_tab2_copy_sources_panel(urls: list[str]) -> None:
+    if not urls:
+        st.caption("Aucun lien disponible dans les données chargées de cet onglet.")
+        return
+
+    payload = "\n".join(urls)
+    escaped_textarea = html.escape(payload, quote=True)
+
+    components.html(
+        f"""
+        <div style="display:flex;align-items:center;gap:10px;font-family:-apple-system,sans-serif;">
+          <button
+            id="copy-sources-btn"
+            type="button"
+            style="
+              padding:0.45rem 0.9rem;
+              border-radius:10px;
+              border:1px solid rgba(255,255,255,0.18);
+              background:rgba(56,189,248,0.16);
+              color:#F8FAFC;
+              font-size:0.875rem;
+              font-weight:500;
+              cursor:pointer;
+            "
+          >
+            Copier les liens ({len(urls)})
+          </button>
+          <span id="copy-sources-status" style="font-size:0.82rem;color:#94A3B8;"></span>
+        </div>
+        <textarea id="sources-clipboard-buffer" style="position:fixed;left:-9999px;top:-9999px;">{escaped_textarea}</textarea>
+        <script>
+          const btn = document.getElementById("copy-sources-btn");
+          const status = document.getElementById("copy-sources-status");
+          const buffer = document.getElementById("sources-clipboard-buffer");
+          btn.addEventListener("click", async () => {{
+            const text = buffer.value;
+            try {{
+              if (navigator.clipboard && window.isSecureContext) {{
+                await navigator.clipboard.writeText(text);
+                status.textContent = "Copié";
+                return;
+              }}
+              throw new Error("clipboard unavailable");
+            }} catch (_) {{
+              try {{
+                buffer.style.position = "static";
+                buffer.select();
+                document.execCommand("copy");
+                buffer.style.position = "fixed";
+                status.textContent = "Copié (secours)";
+              }} catch (__) {{
+                buffer.style.position = "fixed";
+                status.textContent = "Copie bloquée : utilise le bloc ci-dessous";
+              }}
+            }}
+          }});
+        </script>
+        """,
+        height=46,
+    )
+
+    with st.expander(f"Liens sources ({len(urls)})", expanded=False):
+        st.code(payload, language="text")
+        st.download_button(
+            label="Télécharger sources_onglet2.txt",
+            data=payload.encode("utf-8"),
+            file_name="sources_onglet2.txt",
+            mime="text/plain",
+            key="download_sources_tab2",
+        )
+
+
+# ==============================================================================
 # 2. FONCTIONS QUANTITATIVES (MACRO & ASSET MANAGEMENT)
 # ==============================================================================
 @st.cache_data(ttl=3600)
@@ -253,6 +408,7 @@ def compute_macro_metrics(close_df: pd.DataFrame, rf_annual: float = 0.03) -> pd
             })
     return pd.DataFrame(rows)
 
+
 def simulate_60_40_portfolio(close_df: pd.DataFrame) -> pd.Series:
     equity_cols = [c for c in ["CAC 40", "S&P 500", "Nasdaq"] if c in close_df.columns]
     eq_df = close_df[equity_cols].ffill().dropna(how="all")
@@ -306,32 +462,6 @@ def render_deals_glass(deals_df: pd.DataFrame) -> None:
         secteur = html.escape(str(row.get("secteur", "N/A")), quote=True)
         fonds = html.escape(str(row.get("fonds_meneurs", "N/A")), quote=True)
         these = html.escape(str(row.get("these_1_phrase", row.get("Thèse d'investissement", ""))), quote=True)
-        cards.append(
-            f'<div class="glass-bubble">'
-            f'<div class="glass-bubble-title">{startup}</div>'
-            f'<div class="glass-bubble-meta">'
-            f'<span class="glass-badge">{montant}</span>'
-            f'<span class="glass-badge">{stade}</span>'
-            f'<span class="glass-badge">{secteur}</span>'
-            f'</div>'
-            f'<div class="glass-bubble-body"><strong>Fonds meneurs :</strong> {fonds}</div>'
-            f'<div class="glass-bubble-body" style="margin-top:6px;"><strong>Thèse d&#39;investissement :</strong> {these}</div>'
-            f'</div>'
-        )
-    st.markdown(f'<div class="glass-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
-
-
-def render_deals_glass(deals_df: pd.DataFrame) -> None:
-    if deals_df is None or deals_df.empty:
-        return
-    cards: list[str] = []
-    for row in deals_df.to_dict(orient="records"):
-        startup = str(row.get("entreprise") or row.get("startup") or "Deal")
-        montant = str(row.get("montant", "N/A"))
-        stade = str(row.get("stade", "N/A"))
-        secteur = str(row.get("secteur", "N/A"))
-        fonds = str(row.get("fonds_meneurs", "N/A"))
-        these = str(row.get("these_1_phrase", row.get("Thèse d'investissement", "")))
         cards.append(
             f'<div class="glass-bubble">'
             f'<div class="glass-bubble-title">{startup}</div>'
@@ -630,23 +760,47 @@ DEALS_DATA: {json.dumps(deals_payload, ensure_ascii=False)}"""
     )
     return (response.text or "").strip()
 
+
 # ==============================================================================
-# 5. BARRE LATÉRALE (CLÉ API + PARAMÈTRES — SANS DOUBLON)
+# 5. BARRE LATÉRALE (CLÉ API + CODE D'ACCÈS DISCRET + PARAMÈTRES)
 # ==============================================================================
 with st.sidebar:
+    st.session_state.setdefault("tab3_unlocked", False)
+
+    access_code_input = st.text_input(
+        "Code / Clé API",
+        value="",
+        type="password",
+        key="access_code_input",
+        help="Accès réservé",
+    )
+    configured_code = _get_configured_value("NEWSLETTER_ACCESS_CODE", "ACCESS_CODE")
+    configured_key = _get_configured_value("GEMINI_API_KEY", "GOOGLE_API_KEY")
+
+    candidate = access_code_input.strip()
+    if candidate:
+        if (configured_code and _matches_secret(candidate, configured_code)) or (
+            configured_key and _matches_secret(candidate, configured_key)
+        ):
+            st.session_state["tab3_unlocked"] = True
+        elif _is_valid_api_key_format(candidate):
+            st.session_state["session_gemini_api_key"] = candidate
+            st.session_state["tab3_unlocked"] = True
+
     with st.expander("⚙️ Paramètres & accès IA", expanded=False):
-        secret_key = ""
-        try:
-            if "GEMINI_API_KEY" in st.secrets:
-                secret_key = str(st.secrets["GEMINI_API_KEY"])
-        except Exception:
-            secret_key = ""
+        default_key = candidate if _is_valid_api_key_format(candidate) else (
+            str(st.session_state.get("session_gemini_api_key", "")) or configured_key
+        )
         api_key_input = st.text_input(
             "Clé API Google AI Studio",
-            value=secret_key,
+            value=default_key,
             type="password",
             help="Saisie en mémoire uniquement. Prioritaire sur les Secrets Streamlit si renseignée.",
         )
+        if api_key_input.strip():
+            st.session_state["session_gemini_api_key"] = api_key_input.strip()
+            if _is_valid_api_key_format(api_key_input):
+                st.session_state["tab3_unlocked"] = True
         rf_pct = st.slider(
             "Taux sans risque simplifié (%)",
             min_value=0.0,
@@ -664,7 +818,7 @@ with st.sidebar:
 
 
 # ==============================================================================
-# 6. EN-TÊTE & ONGLETS
+# 6. EN-TÊTE & ONGLETS DYNAMIQUES
 # ==============================================================================
 st.title("European VC & Macro Weekly Tracker")
 st.caption("Terminal léger AM / VC — Données marché (yfinance), Deal Flow RSS & synthèse Gemini")
@@ -677,13 +831,19 @@ if close_df.empty:
 metrics_df = compute_macro_metrics(close_df, rf_annual=rf_pct / 100.0)
 st.session_state["macro_df"] = metrics_df
 
-tab1, tab2, tab3 = st.tabs(
-    [
-        "1. Macro & Asset Management",
-        "2. Deal Flow Venture Capital",
-        "3. Newsletter LinkedIn (1-clic)",
-    ]
-)
+active_key = (api_key_input.strip() or str(st.session_state.get("session_gemini_api_key", "")).strip())
+show_tab3 = _is_tab3_unlocked(active_key)
+
+tab_labels = [
+    "1. Macro & Asset Management",
+    "2. Deal Flow Venture Capital",
+]
+if show_tab3:
+    tab_labels.append("3. Newsletter LinkedIn (1-clic)")
+
+tabs = st.tabs(tab_labels)
+tab1, tab2 = tabs[0], tabs[1]
+tab3 = tabs[2] if show_tab3 else None
 
 # --- ONGLET 1 : MACRO ---
 with tab1:
@@ -696,7 +856,6 @@ with tab1:
             val = row.get("Var. 5 séances (%)")
             delta_txt = f"{val}%" if val is not None and pd.notna(val) else None
         col.metric(label=row["Actif"], value=row["Dernier"], delta=delta_txt)
-
 
     render_macro_glass(metrics_df)
 
@@ -738,7 +897,6 @@ with tab2:
             placeholder='[{"startup":"Mistral","montant":"N/A","stade":"N/A","fonds_meneurs":"N/A","secteur":"IA","these_1_phrase":"..."}]',
         )
 
-    active_key = api_key_input.strip()
     if extract_clicked:
         if not active_key:
             st.warning("Aucune clé API saisie : renseigne ta clé dans la barre latérale ou utilise le secours JSON.")
@@ -779,29 +937,32 @@ with tab2:
     else:
         st.info("Lance l'extraction pour afficher les levées de fonds.")
 
-# --- ONGLET 3 : NEWSLETTER LINKEDIN ---
-with tab3:
-    st.markdown("### Newsletter LinkedIn")
-    st.caption("Génère ton édition hebdomadaire prête à publier (format AM / VC).")
+    tab2_urls = extract_tab2_source_urls(articles, deals_df if isinstance(deals_df, pd.DataFrame) else None)
+    render_tab2_copy_sources_panel(tab2_urls)
 
-    active_key = api_key_input.strip()
-    if st.button("Générer la newsletter", type="primary", use_container_width=False):
-        if not active_key:
-            st.warning("Entre ta clé API Gemini dans « Paramètres & accès IA ».")
-        else:
-            with st.spinner("Rédaction en cours..."):
-                client = get_gemini_client(active_key)
-                newsletter = generate_linkedin_newsletter(
-                    client,
-                    macro_df=st.session_state.get("macro_df", pd.DataFrame()),
-                    deals_df=st.session_state.get("vc_deals", pd.DataFrame()),
-                    period_label=f"the last 5 trading sessions ended {close_df.index.max().strftime('%B %d, %Y')}",
-                    issue_number=int(issue_num),
-                )
-                st.session_state["newsletter_text"] = newsletter
+# --- ONGLET 3 : NEWSLETTER LINKEDIN (INSTANCIÉ UNIQUEMENT SI AUTORISÉ) ---
+if tab3 is not None:
+    with tab3:
+        st.markdown("### Newsletter LinkedIn")
+        st.caption("Génère ton édition hebdomadaire prête à publier (format AM / VC).")
 
-    if st.session_state.get("newsletter_text"):
-        st.markdown(
-            f'<div class="glass-card" style="white-space:pre-wrap; line-height:1.6;">{st.session_state["newsletter_text"]}</div>',
-            unsafe_allow_html=True,
-        )
+        if st.button("Générer la newsletter", type="primary", use_container_width=False):
+            if not active_key:
+                st.warning("Entre ta clé API Gemini dans « Paramètres & accès IA ».")
+            else:
+                with st.spinner("Rédaction en cours..."):
+                    client = get_gemini_client(active_key)
+                    newsletter = generate_linkedin_newsletter(
+                        client,
+                        macro_df=st.session_state.get("macro_df", pd.DataFrame()),
+                        deals_df=st.session_state.get("vc_deals", pd.DataFrame()),
+                        period_label=f"the last 5 trading sessions ended {close_df.index.max().strftime('%B %d, %Y')}",
+                        issue_number=int(issue_num),
+                    )
+                    st.session_state["newsletter_text"] = newsletter
+
+        if st.session_state.get("newsletter_text"):
+            st.markdown(
+                f'<div class="glass-card" style="white-space:pre-wrap; line-height:1.6;">{html.escape(str(st.session_state["newsletter_text"]), quote=True)}</div>',
+                unsafe_allow_html=True,
+            )
